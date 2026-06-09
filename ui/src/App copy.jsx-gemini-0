@@ -1,0 +1,257 @@
+import { useEffect, useState, useMemo } from "react";
+import Tooltip from "@mui/material/Tooltip";
+import {
+  Box,
+  Drawer,
+  List,
+  ListItem,
+  ListItemText,
+  Typography,
+  AppBar,
+  Toolbar,
+  TextField,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableRow,
+  Chip,
+  Paper,
+  InputAdornment,
+  Divider
+} from "@mui/material";
+import SearchIcon from '@mui/icons-material/Search';
+import axios from "axios";
+
+const SERVER_URL = import.meta.env.VITE_SERVER_URL;
+const WS_URL = `${SERVER_URL.replace("http", "ws")}/?token=${import.meta.env.VITE_WS_TOKEN}`;
+
+const statusColors = {
+  passed: "#10b981", // More vibrant emerald
+  failed: "#f43f5e", // Modern rose/red
+  broken: "#f59e0b", // Amber
+  skipped: "#64748b", // Slate
+};
+
+export default function App() {
+  const [workflows, setWorkflows] = useState([]);
+  const [selectedWorkflow, setSelectedWorkflow] = useState(null);
+  const [search, setSearch] = useState("");
+
+  useEffect(() => {
+    const headers = { Authorization: import.meta.env.VITE_WS_TOKEN };
+    axios.get(`${SERVER_URL}/api/workflows`, { headers }).then(async (res) => {
+      const detailed = await Promise.all(
+        res.data.map((id) =>
+          axios.get(`${SERVER_URL}/api/workflows/${id}`, { headers })
+            .then((r) => r.data)
+            .catch(() => ({ id, tests: [], completed: false }))
+        )
+      );
+      setWorkflows(detailed);
+    });
+
+    const ws = new WebSocket(WS_URL);
+    ws.onmessage = (event) => {
+      const msg = JSON.parse(event.data);
+      if (msg.newWorkflow) {
+        axios.get(`${SERVER_URL}/api/workflows/${msg.newWorkflow}`, { headers })
+          .then((r) => setWorkflows((prev) => [r.data, ...prev]));
+      } else if (msg.workflow_id && msg.completed) {
+        setWorkflows((prev) => prev.map((wf) => wf.id === msg.workflow_id ? { ...wf, completed: true } : wf));
+      } else if (msg.workflow_id && msg.test_id) {
+        setWorkflows((prev) => prev.map((wf) => wf.id === msg.workflow_id ? { ...wf, tests: [...(wf.tests || []), msg] } : wf));
+      }
+    };
+    return () => ws.close();
+  }, []);
+
+  const filteredWorkflows = workflows.filter((wf) =>
+    wf.id.toLowerCase().includes(search.toLowerCase())
+  );
+
+  const selected = workflows.find((wf) => wf.id === selectedWorkflow);
+
+  const getWorkflowColor = (wf) => {
+    if (!wf.tests || wf.tests.length === 0) return statusColors.skipped;
+    if (wf.tests.some((t) => t.status === "failed")) return statusColors.failed;
+    if (wf.tests.some((t) => t.status === "broken")) return statusColors.failed; // Following your logic
+    if (wf.tests.every((t) => t.status === "skipped")) return statusColors.skipped;
+    return statusColors.passed;
+  };
+
+  const getStats = (wf) => {
+    const stats = { failed: 0, broken: 0, passed: 0, skipped: 0 };
+    wf.tests?.forEach((t) => { stats[t.status]++; });
+    return stats;
+  };
+
+  return (
+    <Box sx={{ display: "flex", height: "100vh", bgcolor: "#0f172a" }}>
+      {/* Sidebar */}
+      <Drawer
+        variant="permanent"
+        sx={{
+          width: 340,
+          flexShrink: 0,
+          [`& .MuiDrawer-paper`]: {
+            width: 340,
+            boxSizing: "border-box",
+            bgcolor: "#1e293b",
+            borderRight: "1px solid #334155",
+            color: "#f1f5f9",
+          },
+        }}
+      >
+        <Box sx={{ p: 3 }}>
+          <Typography variant="h6" sx={{ fontWeight: 800, mb: 2, color: "#fff", letterSpacing: "-0.5px" }}>
+            REPORTS
+          </Typography>
+          <TextField
+            fullWidth
+            size="small"
+            placeholder="Filter workflows..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            InputProps={{
+              startAdornment: (
+                <InputAdornment position="start">
+                  <SearchIcon sx={{ color: "#94a3b8", fontSize: 20 }} />
+                </InputAdornment>
+              ),
+              sx: { 
+                bgcolor: "#0f172a", 
+                borderRadius: "10px",
+                color: "#f8fafc",
+                "& fieldset": { borderColor: "#334155" },
+              }
+            }}
+          />
+        </Box>
+        <Divider sx={{ borderColor: "#334155" }} />
+        <List sx={{ p: 2, overflowY: "auto" }}>
+          {filteredWorkflows.map((wf) => {
+            const stats = getStats(wf);
+            const isActive = wf.id === selectedWorkflow;
+            return (
+              <ListItem
+                button
+                key={wf.id}
+                onClick={() => setSelectedWorkflow(wf.id)}
+                sx={{
+                  mb: 1,
+                  borderRadius: "12px",
+                  transition: "all 0.2s ease",
+                  bgcolor: isActive ? "#334155" : "transparent",
+                  border: isActive ? "1px solid #475569" : "1px solid transparent",
+                  "&:hover": { bgcolor: "#334155" },
+                }}
+              >
+                <Box sx={{ 
+                  width: 10, height: 10, borderRadius: "50%", 
+                  bgcolor: getWorkflowColor(wf), mr: 2,
+                  boxShadow: `0 0 8px ${getWorkflowColor(wf)}`
+                }} />
+                {!wf.completed && (
+                  <Box sx={{
+                    width: 8, height: 8, borderRadius: "50%", bgcolor: "#fbbf24", mr: 1,
+                    animation: "pulse 2s infinite ease-in-out",
+                    "@keyframes pulse": { "0%": { opacity: 0.4 }, "50%": { opacity: 1 }, "100%": { opacity: 0.4 } }
+                  }} />
+                )}
+                <ListItemText
+                  primary={wf.id}
+                  secondary={`${stats.failed + stats.broken} failed • ${stats.passed} passed`}
+                  primaryTypographyProps={{ sx: { fontSize: "0.9rem", fontWeight: 600, color: isActive ? "#fff" : "#cbd5e1" } }}
+                  secondaryTypographyProps={{ sx: { fontSize: "0.75rem", color: "#94a3b8" } }}
+                />
+              </ListItem>
+            );
+          })}
+        </List>
+      </Drawer>
+
+      {/* Main Content */}
+      <Box component="main" sx={{ flexGrow: 1, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+        <AppBar position="static" elevation={0} sx={{ bgcolor: "#0f172a", borderBottom: "1px solid #1e293b" }}>
+          <Toolbar>
+            <Typography variant="h6" sx={{ fontWeight: 700, color: "#f8fafc" }}>
+              {selectedWorkflow ? `Workflow / ${selectedWorkflow}` : "Dashboard Overview"}
+            </Typography>
+          </Toolbar>
+        </AppBar>
+
+        <Box sx={{ p: 4, flexGrow: 1, overflowY: "auto", bgcolor: "#0f172a" }}>
+          {selected ? (
+            <Box>
+              {/* Summary Header */}
+              <Paper sx={{ p: 3, mb: 4, bgcolor: "#1e293b", borderRadius: "16px", border: "1px solid #334155" }}>
+                <Box sx={{ display: "flex", gap: 4 }}>
+                  {Object.entries(getStats(selected)).map(([key, val]) => (
+                    <Box key={key}>
+                      <Typography sx={{ color: "#94a3b8", fontSize: "0.7rem", fontWeight: 700, textTransform: "uppercase" }}>{key}</Typography>
+                      <Typography variant="h4" sx={{ color: statusColors[key], fontWeight: 800 }}>{val}</Typography>
+                    </Box>
+                  ))}
+                </Box>
+              </Paper>
+
+              {/* Table */}
+              <Paper sx={{ borderRadius: "16px", overflow: "hidden", bgcolor: "#1e293b", border: "1px solid #334155" }}>
+                <Table>
+                  <TableHead sx={{ bgcolor: "#334155" }}>
+                    <TableRow>
+                      <TableCell sx={{ color: "#94a3b8", fontWeight: 700, border: 0 }}>TEST CASE</TableCell>
+                      <TableCell sx={{ color: "#94a3b8", fontWeight: 700, border: 0 }}>ERROR TRACE</TableCell>
+                      <TableCell align="center" sx={{ color: "#94a3b8", fontWeight: 700, border: 0 }}>STATUS</TableCell>
+                      <TableCell align="right" sx={{ color: "#94a3b8", fontWeight: 700, border: 0 }}>DURATION</TableCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {[...selected.tests].sort((a, b) => {
+                      const order = { failed: 1, broken: 2, passed: 3, skipped: 4 };
+                      return order[a.status] - order[b.status];
+                    }).map((test) => (
+                      <TableRow key={test.test_id} sx={{ "&:hover": { bgcolor: "rgba(255,255,255,0.02)" } }}>
+                        <TableCell sx={{ color: "#e2e8f0", borderBottom: "1px solid #334155", fontWeight: 500 }}>{test.test_id}</TableCell>
+                        <TableCell sx={{ borderBottom: "1px solid #334155", maxWidth: 300 }}>
+                          {test.error && (
+                            <Tooltip title={test.error} arrow>
+                              <Typography variant="caption" sx={{ color: "#fda4af", display: "block", textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap" }}>
+                                {test.error}
+                              </Typography>
+                            </Tooltip>
+                          )}
+                        </TableCell>
+                        <TableCell align="center" sx={{ borderBottom: "1px solid #334155" }}>
+                          <Chip 
+                            label={test.status} 
+                            size="small"
+                            sx={{ 
+                              bgcolor: `${statusColors[test.status]}20`, 
+                              color: statusColors[test.status],
+                              fontWeight: 700,
+                              borderRadius: "6px",
+                              border: `1px solid ${statusColors[test.status]}40`
+                            }} 
+                          />
+                        </TableCell>
+                        <TableCell align="right" sx={{ color: "#94a3b8", borderBottom: "1px solid #334155", fontWeight: 600 }}>
+                          {test.duration}ms
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </Paper>
+            </Box>
+          ) : (
+            <Box sx={{ height: "60vh", display: "flex", alignItems: "center", justifyContent: "center", border: "2px dashed #334155", borderRadius: "20px" }}>
+              <Typography sx={{ color: "#64748b" }}>Select a report from the sidebar to view results</Typography>
+            </Box>
+          )}
+        </Box>
+      </Box>
+    </Box>
+  );
+}

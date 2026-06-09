@@ -1,0 +1,439 @@
+import { useEffect, useState, useMemo, useRef, Fragment } from "react";
+import Tooltip from "@mui/material/Tooltip";
+import {
+  Box, Drawer, List, ListItem, ListItemButton, Typography,
+  AppBar, Toolbar, TextField, Table, TableBody, TableCell,
+  TableHead, TableRow, Chip, Paper, Collapse, Button, GlobalStyles
+} from "@mui/material";
+import WarningAmberIcon from '@mui/icons-material/WarningAmber';
+import axios from "axios";
+
+const SERVER_URL = import.meta.env.VITE_SERVER_URL;
+const WS_TOKEN = import.meta.env.VITE_WS_TOKEN;
+const WS_URL = `${SERVER_URL.replace("http", "ws")}/?token=${WS_TOKEN}`;
+
+const statusColors = {
+  passed: "#10b981",
+  failed: "#f43f5e",
+  broken: "#f59e0b",
+  skipped: "#94a3b8",
+  rerun: "#6366f1",
+};
+
+const sidebarStatusColors = {
+  passed: "#10b981",
+  failed: "#f43f5e",
+  broken: "#f43f5e",
+  skipped: "#94a3b8",
+};
+
+const animations = (
+  <GlobalStyles
+    styles={{
+      "@keyframes flash-new": {
+        "0%": { backgroundColor: "rgba(99, 102, 241, 0.5)", border: "1px solid #6366f1" },
+        "100%": { backgroundColor: "transparent", border: "1px solid transparent" },
+      },
+      "@keyframes slide-in": {
+        "from": { opacity: 0, transform: "translateX(-20px)" },
+        "to": { opacity: 1, transform: "translateX(0)" },
+      },
+      "@keyframes pulse-orange": {
+        "0%": { transform: "scale(0.95)", boxShadow: "0 0 0 0 rgba(245, 158, 11, 0.7)" },
+        "70%": { transform: "scale(1)", boxShadow: "0 0 0 6px rgba(245, 158, 11, 0)" },
+        "100%": { transform: "scale(0.95)", boxShadow: "0 0 0 0 rgba(245, 158, 11, 0)" },
+      },
+      "@keyframes pulse-chip": {
+        "0%": { opacity: 0.6 },
+        "50%": { opacity: 1 },
+        "100%": { opacity: 0.6 },
+      },
+    }}
+  />
+);
+
+const HealthBar = ({ stats }) => {
+  const { rerun, ...statusStats } = stats; 
+  const total = Object.values(statusStats).reduce((a, b) => a + b, 0);
+  if (total === 0) return <Box sx={{ height: 4, bgcolor: "#334155", borderRadius: 1 }} />;
+  
+  return (
+    <Box sx={{ display: "flex", height: 6, borderRadius: 1, overflow: "hidden", mt: 1, border: "1px solid #1e293b" }}>
+      {Object.entries(statusStats).map(([key, val]) => (
+        val > 0 && (
+          <Box 
+            key={key} 
+            sx={{ width: `${(val / total) * 100}%`, bgcolor: sidebarStatusColors[key] }} 
+          />
+        )
+      ))}
+    </Box>
+  );
+};
+
+export default function App() {
+  const [newlyAddedId, setNewlyAddedId] = useState(null);
+  const [workflows, setWorkflows] = useState([]);
+  const [selectedWorkflow, setSelectedWorkflow] = useState(null);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState(null);
+  const [expandedTest, setExpandedTest] = useState(null);
+  const [sortConfig, setSortConfig] = useState({ key: 'status', direction: 'asc' });
+  const [groupByError, setGroupByError] = useState(false);
+  const wsRef = useRef(null);
+
+  useEffect(() => {
+    const headers = { Authorization: WS_TOKEN };
+    const abortController = new AbortController();
+    let isMounted = true;
+
+    const fetchData = async () => {
+      try {
+        const res = await axios.get(`${SERVER_URL}/api/workflows`, { headers, signal: abortController.signal });
+        if (!isMounted) return;
+        const detailed = await Promise.all(
+          res.data.map((id) =>
+            axios.get(`${SERVER_URL}/api/workflows/${id}`, { headers, signal: abortController.signal })
+            .then((r) => r.data)
+            .catch(() => ({ id, tests: [], completed: false }))
+          )
+        );
+        if (isMounted) setWorkflows(detailed);
+      } catch (err) {
+        if (!axios.isCancel(err)) console.error(err);
+      }
+    };
+
+    fetchData();
+
+const connect = () => {
+  if (wsRef.current?.readyState === WebSocket.OPEN || wsRef.current?.readyState === WebSocket.CONNECTING) return;
+  const socket = new WebSocket(WS_URL);
+  wsRef.current = socket;
+
+  socket.onmessage = (event) => {
+    if (!isMounted) return;
+    const msg = JSON.parse(event.data);
+
+    if (msg.newWorkflow) {
+      // 2. Встановлюємо ID нового воркфлоу для анімації
+      setNewlyAddedId(msg.newWorkflow);
+      
+      // Прибираємо статус "нового" через 4 секунди
+      setTimeout(() => {
+        if (isMounted) setNewlyAddedId(null);
+      }, 4000);
+
+      setTimeout(() => {
+        axios.get(`${SERVER_URL}/api/workflows/${msg.newWorkflow}`, { headers, signal: abortController.signal })
+          .then((r) => {
+            if (!isMounted) return;
+            setWorkflows((prev) => {
+              const exists = prev.find(w => w.id === r.data.id);
+              if (exists) return prev.map(w => w.id === r.data.id ? r.data : w);
+              return [r.data, ...prev]; // Додаємо на початок списку
+            });
+          }).catch(() => {});
+      }, 300);
+
+    } else if (msg.workflow_id && (msg.completed || msg.test_id)) {
+      setWorkflows((prev) =>
+        prev.map((wf) => {
+          if (wf.id !== msg.workflow_id) return wf;
+          if (msg.completed) return { ...wf, completed: true };
+          const existingTests = wf.tests || [];
+          const updatedTests = existingTests.some(t => t.test_id === msg.test_id)
+            ? existingTests.map(t => t.test_id === msg.test_id ? { ...t, ...msg } : t)
+            : [...existingTests, msg];
+          return { ...wf, tests: updatedTests };
+        })
+      );
+    }
+  };
+  
+  socket.onclose = () => { wsRef.current = null; };
+};
+connect();
+
+    return () => {
+      isMounted = false;
+      abortController.abort();
+      if (wsRef.current) wsRef.current.close();
+    };
+  }, []);
+
+  const handleSort = (key) => {
+    setSortConfig((prev) => ({
+      key,
+      direction: prev.key === key && prev.direction === 'asc' ? 'desc' : 'asc'
+    }));
+  };
+
+  const filteredWorkflows = useMemo(() => 
+    workflows.filter((wf) => wf.id.toLowerCase().includes(search.toLowerCase())),
+    [workflows, search]
+  );
+
+  const selected = workflows.find((wf) => wf.id === selectedWorkflow);
+
+  const getStats = (wf) => {
+    const stats = { failed: 0, broken: 0, passed: 0, skipped: 0, rerun: 0 };
+    wf.tests?.forEach((test) => {
+      if (stats[test.status] !== undefined) stats[test.status]++;
+      if (test.rerun) stats.rerun++;
+    });
+    return stats;
+  };
+
+  const displayTests = useMemo(() => {
+    if (!selected?.tests) return [];
+    let tests = [...selected.tests];
+    
+    if (statusFilter) {
+      if (statusFilter === 'rerun') {
+        tests = tests.filter(t => t.rerun);
+      } else if (statusFilter === 'failed') {
+        tests = tests.filter(t => t.status === 'failed' || t.status === 'broken');
+      } else {
+        tests = tests.filter(t => t.status === statusFilter);
+      }
+    }
+
+    return tests.sort((a, b) => {
+      let aVal = a[sortConfig.key];
+      let bVal = b[sortConfig.key];
+      if (sortConfig.key === 'duration') return sortConfig.direction === 'asc' ? aVal - bVal : bVal - aVal;
+      return sortConfig.direction === 'asc' ? String(aVal || "").localeCompare(String(bVal || "")) : String(bVal || "").localeCompare(String(aVal || ""));
+    });
+  }, [selected, statusFilter, sortConfig]);
+
+  const groupedDisplay = useMemo(() => {
+    if (!groupByError) return null;
+    return displayTests.reduce((acc, test) => {
+      const key = test.status === 'passed' ? 'Passed' : (test.error || 'Unknown Error');
+      if (!acc[key]) acc[key] = [];
+      acc[key].push(test);
+      return acc;
+    }, {});
+  }, [displayTests, groupByError]);
+
+  const formatErrorMessage = (msg) => {
+    if (!msg) return "No error details available.";
+    return msg.split('\n').map((line, i) => {
+      const tokens = line.split(/(\s+|[()[\]{}'"]|[:/\\.])/g);
+      return (
+        <div key={i} style={{ display: 'flex', gap: '12px', lineHeight: '1.5' }}>
+          <span style={{ color: "#475569", userSelect: "none", minWidth: '25px', textAlign: 'right', fontSize: '0.7rem' }}>{i + 1}</span>
+          <span style={{ color: "#cbd5e1" }}>
+            {tokens.map((token, j) => {
+              if (token.includes('/') || token.includes('\\') || token.endsWith('.js') || token.endsWith('.ts')) return <span key={j} style={{ color: "#38bdf8" }}>{token}</span>;
+              if (/^\d+$/.test(token)) return <span key={j} style={{ color: "#a78bfa" }}>{token}</span>;
+              if (/Error|Failed|Exception|Timeout/i.test(token)) return <span key={j} style={{ color: "#fb7185", fontWeight: 'bold' }}>{token}</span>;
+              if (/expected|received|actual/i.test(token)) return <span key={j} style={{ color: "#4ade80" }}>{token}</span>;
+              return <span key={j}>{token}</span>;
+            })}
+          </span>
+        </div>
+      );
+    });
+  };
+
+  const TestRow = ({ test }) => {
+    const isExpanded = expandedTest === test.test_id;
+    const isPassed = test.status === "passed";
+    return (
+      <Fragment>
+        <TableRow 
+          onClick={() => !isPassed && setExpandedTest(isExpanded ? null : test.test_id)}
+          sx={{ 
+            cursor: isPassed ? "default" : "pointer", 
+            bgcolor: isExpanded ? "#1e293b40" : "transparent",
+            "&:hover": { bgcolor: isPassed ? "transparent" : "#1e293b80" },
+            "& td": { borderBottom: "1px solid #1f2937 !important", py: 1.5 }
+          }}
+        >
+          <TableCell>
+            <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+              <Typography sx={{ color: "#f5f5f5", fontSize: "0.85rem", fontWeight: 500 }}>{test.test_id}</Typography>
+              {test.rerun && isPassed && (
+                <Tooltip title="Flaky: Passed after rerun">
+                  <WarningAmberIcon sx={{ fontSize: 16, color: "#f59e0b" }} />
+                </Tooltip>
+              )}
+            </Box>
+          </TableCell>
+          <TableCell>
+            <Tooltip title={test.error || ""} arrow>
+              <Typography variant="body2" sx={{ color: "#64748b", fontSize: "0.75rem", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {test.error || ""}
+              </Typography>
+            </Tooltip>
+          </TableCell>
+          <TableCell align="center">
+            {test.rerun && (
+              <Chip label="R" size="small" sx={{ height: 20, width: 20, fontSize: "0.6rem", fontWeight: 900, bgcolor: isPassed ? "#10b981" : "#f43f5e", color: "#fff", "& .MuiChip-label": { px: 0 } }} />
+            )}
+          </TableCell>
+          <TableCell align="center">
+            <Chip label={test.status} size="small" sx={{ minWidth: 70, height: 22, fontSize: "0.65rem", fontWeight: 800, textTransform: "uppercase", bgcolor: `${statusColors[test.status]}15`, color: statusColors[test.status], border: `1px solid ${statusColors[test.status]}40` }} />
+          </TableCell>
+          <TableCell align="right">
+            <Typography sx={{ color: "#475569", fontSize: "0.75rem", fontFamily: "'JetBrains Mono', monospace" }}>{test.duration}ms</Typography>
+          </TableCell>
+        </TableRow>
+        {!isPassed && (
+          <TableRow>
+            <TableCell colSpan={5} sx={{ p: 0, border: "none" }}>
+              <Collapse in={isExpanded} timeout="auto" unmountOnExit>
+                <Box sx={{ p: 2, mx: 2, mb: 2, bgcolor: "#020617", borderRadius: "8px", border: "1px solid #1e293b", fontFamily: "'JetBrains Mono', monospace", fontSize: "0.8rem", lineHeight: 1.6, maxHeight: "400px", overflow: "auto", boxShadow: "inset 0 2px 8px 0 rgba(0,0,0,0.8)" }}>
+                  {formatErrorMessage(test.error)}
+                </Box>
+              </Collapse>
+            </TableCell>
+          </TableRow>
+        )}
+      </Fragment>
+    );
+  };
+
+  return (
+    <Box sx={{ display: "flex", height: "100vh", bgcolor: "#0b0e14", color: "#e2e8f0" }}>
+      {animations}
+      <Drawer
+        variant="permanent"
+        sx={{
+          width: 340, flexShrink: 0,
+          [`& .MuiDrawer-paper`]: { width: 340, boxSizing: "border-box", bgcolor: "#0f172a", borderRight: "1px solid #1e293b", color: "#e2e8f0" },
+        }}
+      >
+        <Box sx={{ p: 3, pb: 2 }}>
+          <Typography variant="h6" sx={{ fontWeight: 900, color: "#fff", display: "flex", alignItems: "center", gap: 1 }}>
+            <Box sx={{ width: 24, height: 24, bgcolor: "#6366f1", borderRadius: "6px" }} /> Workflows
+          </Typography>
+          <TextField
+            fullWidth size="small" placeholder="Filter" value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            sx={{ mt: 3, "& .MuiOutlinedInput-root": { bgcolor: "#0b0e14", borderRadius: "10px", "& fieldset": { borderColor: "#1e293b" } }, "& .MuiInputBase-input": { color: "#e2e8f0" } }}
+          />
+        </Box>
+        <List sx={{ px: 2, overflowY: "auto" }}>
+{filteredWorkflows.map((wf) => {
+  const isNew = wf.id === newlyAddedId; // Перевірка
+  
+  return (
+    <ListItem 
+      key={wf.id} 
+      sx={{ 
+        mb: 1.5,
+        borderRadius: "12px",
+        // Якщо новий — застосовуємо анімацію спалаху
+        animation: isNew ? "flash-new 3s ease-out" : "none",
+        transition: "all 0.3s ease",
+        // ... решта ваших стилів
+      }}
+    >
+      {/* ... */}
+    </ListItem>
+  );
+})}
+        </List>
+      </Drawer>
+
+      <Box component="main" sx={{ flexGrow: 1, display: "flex", flexDirection: "column", minWidth: 0, bgcolor: "#0b0e14" }}>
+        <AppBar position="static" elevation={0} sx={{ bgcolor: "#0b0e14", borderBottom: "1px solid #1f2937" }}>
+          <Toolbar sx={{ display: "flex", justifyContent: "center", position: "relative" }}>
+            <Typography variant="h6" sx={{ fontWeight: 800, fontSize: "1.1rem", position: "absolute", left: 24 }}>
+              {selectedWorkflow || "Select Report"}
+            </Typography>
+
+            <Box sx={{ display: 'flex', gap: 2, alignItems: 'center' }}>
+              {selected && (
+                <Button 
+                  size="small" variant="outlined" 
+                  onClick={() => setGroupByError(!groupByError)}
+                  sx={{ color: groupByError ? "#6366f1" : "#94a3b8", borderColor: groupByError ? "#6366f1" : "#1f2937", fontSize: '0.65rem', fontWeight: 800 }}
+                >
+                  {groupByError ? "Ungroup" : "Group by Error"}
+                </Button>
+              )}
+              {selected && !selected.completed && (
+                <Chip label="In progress" size="small" sx={{ bgcolor: "rgba(245, 158, 11, 0.15)", color: "#f59e0b", fontWeight: 800, fontSize: "0.65rem", border: "1px solid rgba(245, 158, 11, 0.4)", animation: "pulse-chip 2s infinite ease-in-out" }} />
+              )}
+            </Box>
+          </Toolbar>
+        </AppBar>
+
+        <Box sx={{ p: 4, overflow: "auto" }}>
+          {selected ? (
+            <Box>
+              <Box sx={{ display: "flex", gap: 1, mb: 3, width: "100%", justifyContent: "center" }}>
+                {(() => {
+                  const stats = getStats(selected);
+                  const items = [
+                    { key: 'failed', label: 'Failed', value: stats.failed + stats.broken, color: statusColors.failed },
+                    { key: 'passed', label: 'Passed', value: stats.passed, color: statusColors.passed },
+                    { key: 'skipped', label: 'Skipped', value: stats.skipped, color: statusColors.skipped },
+                    { key: 'rerun', label: 'Rerun', value: stats.rerun, color: statusColors.rerun },
+                  ];
+                  return items.map((item) => (
+                    <Paper 
+                      key={item.key} elevation={0} 
+                      onClick={() => setStatusFilter(statusFilter === item.key ? null : item.key)} 
+                      sx={{ 
+                        width: 90, p: "8px 4px", bgcolor: statusFilter === item.key ? "#1e293b" : "#111827", 
+                        border: statusFilter === item.key ? `1px solid ${item.color}` : "1px solid #1f2937", 
+                        borderRadius: "8px", cursor: "pointer", display: "flex", flexDirection: "column", 
+                        alignItems: "center", justifyContent: "center", transition: "all 0.2s ease-in-out",
+                        "&:hover": { borderColor: item.color, bgcolor: "#1e293b" }
+                      }}
+                    >
+                      <Typography sx={{ color: "#64748b", fontSize: "0.55rem", fontWeight: 800, textTransform: "uppercase", letterSpacing: 0.5, textAlign: "center" }}>{item.label}</Typography>
+                      <Typography variant="h6" sx={{ color: item.color, fontWeight: 900, fontSize: "1.1rem", lineHeight: 1, mt: 0.5 }}>{item.value}</Typography>
+                    </Paper>
+                  ));
+                })()}
+              </Box>
+
+              <Paper elevation={0} sx={{ borderRadius: "16px", overflow: "hidden", bgcolor: "#0b0e14", border: "1px solid #1f2937" }}>
+                <Table size="small" sx={{ tableLayout: "fixed" }} stickyHeader>
+                  <TableHead>
+                    <TableRow sx={{ "& th": { bgcolor: "#1f2937", borderBottom: "none", color: "#94a3b8", fontWeight: 800, fontSize: "0.75rem", cursor: 'pointer' } }}>
+                      <TableCell sx={{ width: "30%" }} onClick={() => handleSort('test_id')}>TEST CASE {sortConfig.key === 'test_id' && (sortConfig.direction === 'asc' ? '↑' : '↓')}</TableCell>
+                      <TableCell sx={{ width: "35%" }}>ERROR TRACE</TableCell>
+                      <TableCell align="center" sx={{ width: "8%" }} onClick={() => handleSort('rerun')}>R</TableCell>
+                      <TableCell align="center" sx={{ width: "12%" }} onClick={() => handleSort('status')}>STATUS {sortConfig.key === 'status' && (sortConfig.direction === 'asc' ? '↑' : '↓')}</TableCell>
+                      <TableCell align="right" sx={{ width: "15%" }} onClick={() => handleSort('duration')}>DURATION {sortConfig.key === 'duration' && (sortConfig.direction === 'asc' ? '↑' : '↓')}</TableCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {groupByError ? (
+                      Object.entries(groupedDisplay).map(([errorGroup, tests]) => (
+                        <Fragment key={errorGroup}>
+                          <TableRow sx={{ bgcolor: "#1e293b60" }}>
+                            <TableCell colSpan={5} sx={{ py: 1, px: 2, borderBottom: "1px solid #334155" }}>
+                              <Typography sx={{ color: errorGroup === 'Passed' ? "#10b981" : "#fb7185", fontSize: "0.7rem", fontWeight: 800, fontFamily: 'monospace' }}>
+                                {errorGroup === 'Passed' ? "✓ PASSED TESTS" : `✕ ${errorGroup.substring(0, 120)}...`} ({tests.length})
+                              </Typography>
+                            </TableCell>
+                          </TableRow>
+                          {tests.map(test => <TestRow key={test.test_id} test={test} />)}
+                        </Fragment>
+                      ))
+                    ) : (
+                      displayTests.map((test) => <TestRow key={test.test_id} test={test} />)
+                    )}
+                  </TableBody>
+                </Table>
+              </Paper>
+            </Box>
+          ) : (
+            <Box sx={{ height: "60vh", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", opacity: 0.5 }}>
+              <Box sx={{ width: 48, height: 48, border: "2px dashed #334155", borderRadius: "12px", mb: 2 }} />
+              <Typography variant="body1">Select a workflow from the left pane</Typography>
+            </Box>
+          )}
+        </Box>
+      </Box>
+    </Box>
+  );
+}

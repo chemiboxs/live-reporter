@@ -1,0 +1,62 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+
+# Runtime data
+pids
+*.pid
+*.seed
+*.pid.lock
+
+# Dependency directories
+node_modules/
+
+# Typescript v1 declaration files
+typings/
+
+# Optional npm cache directory
+.npm
+
+# Output of 'npm pack'
+*.tgz
+
+# dotenv environment variables file
+.env*
+
+# local script to run required preconditions
+*launch*.sh
+
+# Cerrs
+*.pem
+*.key
+
+# MAC
+.DS_Store
+
+# IDE
+.idea
+*.orig
+.vscode/settings.json
+
+# Compiled code folders
+dist
+build
+built
+
+# Other
+tmp
+temp/data/*
+!temp/data/.gitkeep
+temp/downloads/*
+!temp/downloads/.gitkeep
+config/secret.js
+config/secret.ts
+Thumbs.db
+*playground.*
+package-lock.json
+playground/*
+*.log
+.cache
+!.cache/.gitkeep
+*.tsbuildinfo

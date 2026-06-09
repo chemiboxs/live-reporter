@@ -1,0 +1,50 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/workflows",
+      "description": "Retrieve a list of workflow IDs sorted by creation time (newest first).",
+      "response_example": ["wf-1715250000000", "wf-1715250000001"]
+    },
+    {
+      "method": "GET",
+      "path": "/api/results/:id",
+      "description": "Retrieve all test results for a specific workflow.",
+      "response_example": [
+        {
+          "workflow_id": "wf-1715250000000",
+          "test_id": "test-1234",
+          "status": "passed",
+          "error": null,
+          "duration": 120
+        },
+        {
+          "workflow_id": "wf-1715250000000",
+          "completed": true
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/api/push-result",
+      "description": "Send a test result or a completion signal for a workflow.",
+      "request_example": {
+        "workflow_id": "wf-1715250000000",
+        "test_id": "test-5678",
+        "status": "failed",
+        "error": "AssertionError: expected true got false",
+        "duration": 200
+      },
+      "completion_example": {
+        "workflow_id": "wf-1715250000000",
+        "completed": true
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/health",
+      "description": "Check server health status.",
+      "response_example": { "status": "ok" }
+    }
+  ]
+}

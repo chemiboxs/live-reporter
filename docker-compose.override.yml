@@ -1,0 +1,6 @@
+version: "3.9"
+
+services:
+  backend:
+    environment:
+      WS_TOKEN: ${WS_TOKEN}

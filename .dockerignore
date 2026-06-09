@@ -1,0 +1,17 @@
+ui
+fake
+node_modules
+npm-debug.log
+
+.DS_Store
+.vscode
+.idea
+
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+.env
+
+.git
+.gitignore

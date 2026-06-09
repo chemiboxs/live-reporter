@@ -1,0 +1,223 @@
+import { useEffect, useState, useMemo } from "react";
+import {
+  Box, Drawer, List, ListItem, Typography, AppBar, Toolbar, 
+  TextField, Table, TableBody, TableCell, TableHead, TableRow, 
+  Chip, Tooltip, Paper
+} from "@mui/material";
+import axios from "axios";
+
+const SERVER_URL = import.meta.env.VITE_SERVER_URL;
+const WS_URL = `${SERVER_URL.replace("http", "ws")}/?token=${import.meta.env.VITE_WS_TOKEN}`;
+
+const COLORS = {
+  passed: "#00c853",
+  failed: "#ff5252",
+  broken: "#ffab40", // Orange for table only
+  skipped: "#78909c",
+  bg: "#050505",
+  surface: "#121212",
+  border: "#222"
+};
+
+export default function App() {
+  const [workflows, setWorkflows] = useState([]);
+  const [selectedWorkflow, setSelectedWorkflow] = useState(null);
+  const [search, setSearch] = useState("");
+
+  useEffect(() => {
+    const headers = { Authorization: import.meta.env.VITE_WS_TOKEN };
+    axios.get(`${SERVER_URL}/api/workflows`, { headers }).then(async (res) => {
+      const detailed = await Promise.all(
+        res.data.map((id) =>
+          axios.get(`${SERVER_URL}/api/workflows/${id}`, { headers })
+            .then((r) => r.data)
+            .catch(() => ({ id, tests: [], completed: false }))
+        )
+      );
+      setWorkflows(detailed);
+    });
+
+    const ws = new WebSocket(WS_URL);
+    ws.onmessage = (event) => {
+      const msg = JSON.parse(event.data);
+      if (msg.newWorkflow) {
+        axios.get(`${SERVER_URL}/api/workflows/${msg.newWorkflow}`, { headers })
+          .then((r) => setWorkflows((prev) => [r.data, ...prev]));
+      } else if (msg.workflow_id) {
+        setWorkflows((prev) => prev.map((wf) => {
+          if (wf.id !== msg.workflow_id) return wf;
+          return msg.completed ? { ...wf, completed: true } : { ...wf, tests: [...(wf.tests || []), msg] };
+        }));
+      }
+    };
+    return () => ws.close();
+  }, []);
+
+  const getStats = (wf) => {
+    const stats = { failed: 0, broken: 0, passed: 0, skipped: 0 };
+    wf.tests?.forEach((t) => { if (stats[t.status] !== undefined) stats[t.status]++; });
+    return stats;
+  };
+
+  const filteredWorkflows = useMemo(() => 
+    workflows.filter((wf) => wf.id.toLowerCase().includes(search.toLowerCase())),
+    [workflows, search]
+  );
+
+  const selected = workflows.find((wf) => wf.id === selectedWorkflow);
+
+  return (
+    <Box sx={{ display: "flex", height: "100vh", bgcolor: COLORS.bg, color: "#fff", fontFamily: "Inter, system-ui" }}>
+      
+      {/* LEFT NAV: Workflow Discovery */}
+      <Drawer
+        variant="permanent"
+        sx={{
+          width: 300,
+          "& .MuiDrawer-paper": { width: 300, bgcolor: COLORS.surface, borderRight: `1px solid ${COLORS.border}`, color: "inherit" }
+        }}
+      >
+        <Box sx={{ p: 2, borderBottom: `1px solid ${COLORS.border}` }}>
+          <Typography sx={{ fontWeight: 900, fontSize: "1.2rem", mb: 2, letterSpacing: "-0.04em" }}>CORE_REPORTS</Typography>
+          <TextField
+            fullWidth size="small" placeholder="Filter Workflows..."
+            value={search} onChange={(e) => setSearch(e.target.value)}
+            sx={{ "& .MuiOutlinedInput-root": { bgcolor: "#000", borderRadius: 1, fontSize: "0.8rem" } }}
+          />
+        </Box>
+        <List sx={{ p: 1 }}>
+          {filteredWorkflows.map((wf) => {
+            const stats = getStats(wf);
+            const isSelected = wf.id === selectedWorkflow;
+            const errorCount = stats.failed + stats.broken;
+            return (
+              <ListItem
+                key={wf.id}
+                onClick={() => setSelectedWorkflow(wf.id)}
+                sx={{
+                  mb: 0.5, borderRadius: 1, cursor: "pointer", flexDirection: "column", alignItems: "flex-start",
+                  bgcolor: isSelected ? "#222" : "transparent",
+                  "&:hover": { bgcolor: "#1a1a1a" }
+                }}
+              >
+                <Box sx={{ display: "flex", width: "100%", justifyContent: "space-between", alignItems: "center" }}>
+                  <Typography sx={{ fontSize: "0.75rem", fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis" }}>{wf.id}</Typography>
+                  {!wf.completed && <Box className="pulse-dot" />}
+                </Box>
+                <Box sx={{ display: "flex", gap: 1, mt: 0.5 }}>
+                   <Typography sx={{ fontSize: "0.65rem", color: errorCount > 0 ? COLORS.failed : "#666", fontWeight: 800 }}>
+                    {errorCount} ERR
+                   </Typography>
+                   <Typography sx={{ fontSize: "0.65rem", color: "#666" }}>{wf.tests.length} TOTAL</Typography>
+                </Box>
+              </ListItem>
+            );
+          })}
+        </List>
+      </Drawer>
+
+      {/* MAIN VIEW */}
+      <Box sx={{ flexGrow: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
+        {selected ? (
+          <>
+            <AppBar position="static" elevation={0} sx={{ bgcolor: "transparent", borderBottom: `1px solid ${COLORS.border}` }}>
+              <Toolbar sx={{ justifyContent: "space-between" }}>
+                <Typography sx={{ fontWeight: 800, fontSize: "0.9rem" }}>{selected.id}</Typography>
+                {!selected.completed && <Chip label="RUNNING" size="small" sx={{ bgcolor: COLORS.broken, color: "#000", fontWeight: 900, fontSize: "0.6rem" }} />}
+              </Toolbar>
+            </AppBar>
+
+            <Box sx={{ p: 0, display: "flex", flexGrow: 1, overflow: "hidden" }}>
+              {/* TABLE AREA */}
+              <Box sx={{ flexGrow: 1, overflowY: "auto", p: 2 }}>
+                <Table stickyHeader sx={{ tableLayout: "fixed" }}>
+                  <TableHead>
+                    <TableRow>
+                      <TableCell sx={{ bgcolor: COLORS.bg, color: "#444", fontWeight: 800, fontSize: "0.65rem", width: "250px" }}>TEST_ID</TableCell>
+                      <TableCell sx={{ bgcolor: COLORS.bg, color: "#444", fontWeight: 800, fontSize: "0.65rem" }}>ERROR_TRACE</TableCell>
+                      <TableCell align="center" sx={{ bgcolor: COLORS.bg, color: "#444", fontWeight: 800, fontSize: "0.65rem", width: "100px" }}>STATUS</TableCell>
+                      <TableCell align="right" sx={{ bgcolor: COLORS.bg, color: "#444", fontWeight: 800, fontSize: "0.65rem", width: "80px" }}>TIME</TableCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {[...selected.tests].sort((a,b) => (a.status === 'failed' || a.status === 'broken' ? -1 : 1)).map((test) => (
+                      <TableRow key={test.test_id} sx={{ "&:hover": { bgcolor: "#0f0f0f" } }}>
+                        <TableCell sx={{ borderBottom: `1px solid ${COLORS.border}`, fontSize: "0.75rem", fontFamily: "monospace", color: "#aaa", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {test.test_id}
+                        </TableCell>
+                        <TableCell sx={{ borderBottom: `1px solid ${COLORS.border}` }}>
+                          {test.error ? (
+                            <Tooltip title={test.error} arrow>
+                              <Typography sx={{ 
+                                fontSize: "0.7rem", color: test.status === 'failed' ? COLORS.failed : COLORS.broken,
+                                whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", cursor: "default",
+                                bgcolor: "rgba(255,255,255,0.03)", px: 1, borderRadius: 0.5
+                              }}>
+                                {test.error}
+                              </Typography>
+                            </Tooltip>
+                          ) : <Typography sx={{ color: "#222" }}>—</Typography>}
+                        </TableCell>
+                        <TableCell align="center" sx={{ borderBottom: `1px solid ${COLORS.border}` }}>
+                          <Box sx={{ fontSize: "0.6rem", fontWeight: 900, color: COLORS[test.status], textTransform: "uppercase", border: `1px solid ${COLORS[test.status]}50`, display: "inline-block", px: 1, borderRadius: "2px" }}>
+                            {test.status}
+                          </Box>
+                        </TableCell>
+                        <TableCell align="right" sx={{ borderBottom: `1px solid ${COLORS.border}`, fontSize: "0.7rem", color: "#555" }}>
+                          {test.duration}ms
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </Box>
+
+              {/* STATS RAIL (Right Side) */}
+              <Box sx={{ width: 200, borderLeft: `1px solid ${COLORS.border}`, p: 3, bgcolor: COLORS.surface }}>
+                <Typography sx={{ fontSize: "0.65rem", fontWeight: 900, color: "#444", mb: 4 }}>METRICS</Typography>
+                
+                <Box sx={{ mb: 4 }}>
+                  <Typography sx={{ color: COLORS.failed, fontSize: "1.5rem", fontWeight: 900 }}>
+                    {getStats(selected).failed + getStats(selected).broken}
+                  </Typography>
+                  <Typography sx={{ fontSize: "0.65rem", color: "#666", fontWeight: 700 }}>FAILED / BROKEN</Typography>
+                </Box>
+
+                <Box sx={{ mb: 4 }}>
+                  <Typography sx={{ color: COLORS.passed, fontSize: "1.5rem", fontWeight: 900 }}>
+                    {getStats(selected).passed}
+                  </Typography>
+                  <Typography sx={{ fontSize: "0.65rem", color: "#666", fontWeight: 700 }}>PASSED</Typography>
+                </Box>
+
+                <Box>
+                  <Typography sx={{ color: COLORS.skipped, fontSize: "1.5rem", fontWeight: 900 }}>
+                    {getStats(selected).skipped}
+                  </Typography>
+                  <Typography sx={{ fontSize: "0.65rem", color: "#666", fontWeight: 700 }}>SKIPPED</Typography>
+                </Box>
+              </Box>
+            </Box>
+          </>
+        ) : (
+          <Box sx={{ m: "auto", textAlign: "center" }}>
+            <Typography sx={{ color: "#333", fontWeight: 800 }}>SELECT WORKFLOW TO VIEW TRACES</Typography>
+          </Box>
+        )}
+      </Box>
+
+      <style>{`
+        .pulse-dot {
+          width: 6px; height: 6px; background: ${COLORS.broken}; border-radius: 50%;
+          box-shadow: 0 0 8px ${COLORS.broken};
+          animation: pulse 2s infinite linear;
+        }
+        @keyframes pulse {
+          0% { opacity: 1; } 50% { opacity: 0.3; } 100% { opacity: 1; }
+        }
+        ::-webkit-scrollbar { width: 4px; }
+        ::-webkit-scrollbar-thumb { background: #333; border-radius: 10px; }
+      `}</style>
+    </Box>
+  );
+}
