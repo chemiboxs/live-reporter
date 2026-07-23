@@ -8,13 +8,13 @@ services:
       - "3000:3000"
     depends_on:
       - redis
+    env_file:
+      - .env
     environment:
-      # бекенд буде підключатися до Redis за ім'ям сервісу "redis"
       REDIS_HOST: redis
       REDIS_PORT: 6379
 
   redis:
     image: redis:7-alpine
     container_name: reporter-redis
-    # порт не проброшений назовні, Redis доступний лише всередині docker-compose мережі
-    # якщо потрібно дебажити з хоста, можна тимчасово додати ports: - "6379:6379"
+

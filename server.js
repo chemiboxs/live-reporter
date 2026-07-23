@@ -10,21 +10,64 @@ const server = createServer(app);
 const wss = new WebSocketServer({ server });
 const redis = new Redis({
   host: process.env.REDIS_HOST || "localhost",
-  port: process.env.REDIS_PORT || 6379
+  port: process.env.REDIS_PORT || 6379,
+  lazyConnect: true,
+  maxRetriesPerRequest: null,
 });
 
-app.use(cors({ origin: ["http://localhost:5173"] }));
+redis.on("error", (err) => {
+  console.error(`[${new Date().toISOString()}] Redis error:`, err.message);
+});
+
+redis.connect().catch((err) => {
+  console.error(`[${new Date().toISOString()}] Redis connection failed:`, err.message);
+});
+
+function safeJsonParse(str) {
+  try {
+    return JSON.parse(str);
+  } catch {
+    return null;
+  }
+}
+
+function broadcast(data) {
+  const msg = typeof data === "string" ? data : JSON.stringify(data);
+  wss.clients.forEach((client) => {
+    if (client.readyState === 1) {
+      try {
+        client.send(msg);
+      } catch (err) {
+        console.error(`[${new Date().toISOString()}] WS send error:`, err.message);
+      }
+    }
+  });
+}
+
+function asyncHandler(fn) {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+function log(req, _res, next) {
+  console.log(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl}`);
+  next();
+}
+
+app.use(cors({
+  origin: "http://localhost:5173",
+  allowedHeaders: ["Content-Type", "Authorization"],
+}));
+
 app.use(express.json());
+app.use(log);
 
-// якщо бекенд працює за проксі (Docker, nginx, Cloudflare Tunnel)
-app.set("trust proxy", 1);
-
-// Rate limit
 const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 1000,
   standardHeaders: true,
-  legacyHeaders: false
+  legacyHeaders: false,
 });
 app.use("/api/push-result", apiLimiter);
 
@@ -36,45 +79,39 @@ app.use("/api", (req, res, next) => {
   next();
 });
 
-const TTL_SECONDS = 4 * 60 * 60; // 4 години
-const IDLE_TIMEOUT_MS = 60 * 1000; // 1 хвилина
-
-// Map для відслідження часу останнього оновлення кожного workflow
+const TTL_SECONDS = 4 * 60 * 60;
+const IDLE_TIMEOUT_MS = 60 * 1000;
 const workflowLastUpdate = new Map();
 
-// функція для перевірки idle workflows
 const checkIdleWorkflows = async () => {
-  const now = Date.now();
-  const keys = await redis.keys("workflow:*");
+  try {
+    const now = Date.now();
+    const keys = await redis.keys("workflow:*");
 
-  for (const key of keys) {
-    const id = key.replace("workflow:", "");
-    const lastUpdate = workflowLastUpdate.get(id);
-    const completed = await redis.get(`workflow_completed:${id}`);
-    const idle = await redis.get(`workflow_idle:${id}`);
+    for (const key of keys) {
+      const id = key.replace("workflow:", "");
+      const lastUpdate = workflowLastUpdate.get(id);
+      const completed = await redis.get(`workflow_completed:${id}`);
+      const idle = await redis.get(`workflow_idle:${id}`);
 
-    if (!completed && !idle && lastUpdate && now - lastUpdate > IDLE_TIMEOUT_MS) {
-      await redis.set(`workflow_idle:${id}`, "true", "EX", TTL_SECONDS);
-
-      wss.clients.forEach(client => {
-        if (client.readyState === 1) {
-          client.send(JSON.stringify({ workflow_id: id, idle: true }));
-        }
-      });
-
-      console.log(`Workflow ${id} marked as idle`);
+      if (!completed && !idle && lastUpdate && now - lastUpdate > IDLE_TIMEOUT_MS) {
+        await redis.set(`workflow_idle:${id}`, "true", "EX", TTL_SECONDS);
+        broadcast({ workflow_id: id, idle: true });
+        console.log(`[${new Date().toISOString()}] Workflow ${id} marked as idle`);
+      }
     }
+  } catch (err) {
+    console.error(`[${new Date().toISOString()}] Idle check error:`, err.message);
   }
 };
 
 setInterval(checkIdleWorkflows, 30 * 1000);
 
-// список workflow
-app.get("/api/workflows", async (req, res) => {
+app.get("/api/workflows", asyncHandler(async (req, res) => {
   const keys = await redis.keys("workflow:*");
 
   const workflows = await Promise.all(
-    keys.map(async k => {
+    keys.map(async (k) => {
       const id = k.replace("workflow:", "");
       const ts = await redis.get(`workflow_created:${id}`);
       const name = await redis.get(`workflow_name:${id}`);
@@ -84,17 +121,16 @@ app.get("/api/workflows", async (req, res) => {
   );
 
   workflows.sort((a, b) => b.ts - a.ts);
-  res.json(workflows.map(w => {
+  res.json(workflows.map((w) => {
     const item = { workflow_id: w.id, workflow_name: w.name };
     if (w.fePrId) {
       item.fe_pr_id = w.fePrId;
     }
     return item;
   }));
-});
+}));
 
-// деталі конкретного workflow
-app.get("/api/workflows/:id", async (req, res) => {
+app.get("/api/workflows/:id", asyncHandler(async (req, res) => {
   const { id } = req.params;
 
   const exists = await redis.exists(`workflow:${id}`);
@@ -103,19 +139,21 @@ app.get("/api/workflows/:id", async (req, res) => {
   }
 
   const results = await redis.lrange(`workflow:${id}`, 0, -1);
-  const tests = results.map(r => JSON.parse(r));
+  const tests = results.map(safeJsonParse).filter(Boolean);
 
-  const completed = await redis.get(`workflow_completed:${id}`);
-  const idle = await redis.get(`workflow_idle:${id}`);
-  const name = await redis.get(`workflow_name:${id}`);
-  const fePrId = await redis.get(`workflow_fe_pr_id:${id}`);
+  const [completed, idle, name, fePrId] = await Promise.all([
+    redis.get(`workflow_completed:${id}`),
+    redis.get(`workflow_idle:${id}`),
+    redis.get(`workflow_name:${id}`),
+    redis.get(`workflow_fe_pr_id:${id}`),
+  ]);
 
   const wf = {
     workflow_id: id,
     workflow_name: name,
     tests,
     completed: !!completed,
-    idle: !!idle
+    idle: !!idle,
   };
 
   if (fePrId) {
@@ -123,14 +161,13 @@ app.get("/api/workflows/:id", async (req, res) => {
   }
 
   res.json(wf);
-});
+}));
 
 app.get("/health", (req, res) => {
   res.json({ status: "ok" });
 });
 
-// результати для конкретного workflow
-app.get("/api/results/:id", async (req, res) => {
+app.get("/api/results/:id", asyncHandler(async (req, res) => {
   const { id } = req.params;
 
   const exists = await redis.exists(`workflow:${id}`);
@@ -139,34 +176,31 @@ app.get("/api/results/:id", async (req, res) => {
   }
 
   const results = await redis.lrange(`workflow:${id}`, 0, -1);
-  const parsed = results.map(r => JSON.parse(r));
+  const parsed = results.map(safeJsonParse).filter(Boolean);
 
-  const completed = await redis.get(`workflow_completed:${id}`);
-  const idle = await redis.get(`workflow_idle:${id}`);
-  const name = await redis.get(`workflow_name:${id}`);
-  const fePrId = await redis.get(`workflow_fe_pr_id:${id}`);
+  const [completed, idle, name, fePrId] = await Promise.all([
+    redis.get(`workflow_completed:${id}`),
+    redis.get(`workflow_idle:${id}`),
+    redis.get(`workflow_name:${id}`),
+    redis.get(`workflow_fe_pr_id:${id}`),
+  ]);
 
   if (completed) {
     const completedItem = { workflow_id: id, workflow_name: name, completed: true };
-    if (fePrId) {
-      completedItem.fe_pr_id = fePrId;
-    }
+    if (fePrId) completedItem.fe_pr_id = fePrId;
     parsed.push(completedItem);
   }
 
   if (idle) {
     const idleItem = { workflow_id: id, workflow_name: name, idle: true };
-    if (fePrId) {
-      idleItem.fe_pr_id = fePrId;
-    }
+    if (fePrId) idleItem.fe_pr_id = fePrId;
     parsed.push(idleItem);
   }
 
   res.json(parsed);
-});
+}));
 
-// прийом результатів
-app.post("/api/push-result", async (req, res) => {
+app.post("/api/push-result", asyncHandler(async (req, res) => {
   const result = req.body;
 
   if (!result.workflow_id) {
@@ -181,8 +215,7 @@ app.post("/api/push-result", async (req, res) => {
   if (!exists) {
     await redis.set(`workflow_created:${result.workflow_id}`, Date.now(), "EX", TTL_SECONDS);
     await redis.set(`workflow_name:${result.workflow_id}`, result.workflow_name, "EX", TTL_SECONDS);
-    
-    // Збережи fe_pr_id якщо є
+
     if (result.fe_pr_id) {
       await redis.set(`workflow_fe_pr_id:${result.workflow_id}`, result.fe_pr_id, "EX", TTL_SECONDS);
     }
@@ -192,12 +225,7 @@ app.post("/api/push-result", async (req, res) => {
 
   if (result.completed || result.test_id) {
     await redis.del(`workflow_idle:${result.workflow_id}`);
-
-    wss.clients.forEach(client => {
-      if (client.readyState === 1) {
-        client.send(JSON.stringify({ workflow_id: result.workflow_id, workflow_name: result.workflow_name, idle: false }));
-      }
-    });
+    broadcast({ workflow_id: result.workflow_id, workflow_name: result.workflow_name, idle: false });
   }
 
   if (result.completed) {
@@ -209,11 +237,7 @@ app.post("/api/push-result", async (req, res) => {
       completedMsg.fe_pr_id = fePrId;
     }
 
-    wss.clients.forEach(client => {
-      if (client.readyState === 1) {
-        client.send(JSON.stringify(completedMsg));
-      }
-    });
+    broadcast(completedMsg);
 
     return res.sendStatus(200);
   }
@@ -222,47 +246,35 @@ app.post("/api/push-result", async (req, res) => {
   let isRerun = false;
 
   for (const r of currentResults) {
-    const parsed = JSON.parse(r);
-    if (parsed.test_id === result.test_id) {
+    const parsed = safeJsonParse(r);
+    if (parsed && parsed.test_id === result.test_id) {
       await redis.lrem(`workflow:${result.workflow_id}`, 1, r);
-      if (parsed.rerun || true) {
-        isRerun = true;
-      }
+      isRerun = true;
       break;
     }
   }
 
-  const finalResult = { 
-    ...result, 
-    rerun: isRerun || !!result.rerun 
+  const finalResult = {
+    ...result,
+    rerun: isRerun || !!result.rerun,
   };
 
   await redis.lpush(`workflow:${result.workflow_id}`, JSON.stringify(finalResult));
   await redis.expire(`workflow:${result.workflow_id}`, TTL_SECONDS);
 
-  wss.clients.forEach(client => {
-    if (client.readyState === 1) {
-      client.send(JSON.stringify(finalResult));
-    }
-  });
+  broadcast(finalResult);
 
   if (!exists) {
     const newWorkflowMsg = { newWorkflow: result.workflow_id, workflow_name: result.workflow_name };
     if (result.fe_pr_id) {
       newWorkflowMsg.fe_pr_id = result.fe_pr_id;
     }
-    
-    wss.clients.forEach(client => {
-      if (client.readyState === 1) {
-        client.send(JSON.stringify(newWorkflowMsg));
-      }
-    });
+    broadcast(newWorkflowMsg);
   }
 
   res.sendStatus(200);
-});
+}));
 
-// WebSocket з авторизацією
 wss.on("connection", (ws, req) => {
   const params = new URLSearchParams(req.url.replace("/?", ""));
   const token = params.get("token");
@@ -272,10 +284,22 @@ wss.on("connection", (ws, req) => {
     return;
   }
 
-  console.log("WS client connected");
+  console.log(`[${new Date().toISOString()}] WS client connected`);
 });
 
-// старт сервера
+app.use((req, res) => {
+  res.status(404).json({ error: "Not found" });
+});
+
+app.use((err, req, res, _next) => {
+  console.error(`[${new Date().toISOString()}] Unhandled error:`, err.message || err);
+  res.status(500).json({ error: "Internal server error" });
+});
+
+server.on("error", (err) => {
+  console.error(`[${new Date().toISOString()}] Server error:`, err.message);
+});
+
 server.listen(3000, () => {
-  console.log("REST API + WS running on http://localhost:3000");
+  console.log(`[${new Date().toISOString()}] REST API + WS running on http://localhost:3000`);
 });
