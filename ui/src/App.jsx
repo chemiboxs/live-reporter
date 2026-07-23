@@ -2,7 +2,7 @@ import { useEffect, useState, useMemo, useCallback, Fragment } from "react";
 import {
   Box, Drawer, List, Typography,
   AppBar, Toolbar, TextField, Table, TableBody, TableCell,
-  TableHead, TableRow, Chip, Paper, Button, Alert, ThemeProvider
+  TableHead, TableRow, Chip, Paper, Button, ThemeProvider
 } from "@mui/material";
 import Brightness4Icon from "@mui/icons-material/Brightness4";
 import Brightness7Icon from "@mui/icons-material/Brightness7";
@@ -65,16 +65,9 @@ export default function App() {
     if (!selected?.tests) return [];
     let tests = filterTestsByStatus(selected.tests, effectiveStatusFilter);
     tests = tests.filter((t) => t.duration >= durationRange[0] && t.duration <= durationRange[1]);
-    return tests.sort((a, b) => {
-      const aVal = a[sortConfig.key];
-      const bVal = b[sortConfig.key];
-      if (sortConfig.key === "duration") {
-        return sortConfig.direction === "asc" ? aVal - bVal : bVal - aVal;
-      }
-      return sortConfig.direction === "asc"
-        ? String(aVal || "").localeCompare(String(bVal || ""))
-        : String(bVal || "").localeCompare(String(aVal || ""));
-    });
+    return tests.sort((a, b) =>
+      compareByField(a[sortConfig.key], b[sortConfig.key], sortConfig.key, sortConfig.direction)
+    );
   }, [selected, effectiveStatusFilter, sortConfig, durationRange]);
 
   const groupedDisplay = useMemo(() => {
@@ -172,12 +165,6 @@ export default function App() {
       <ErrorBoundary>
       <Box sx={{ display: "flex", height: "100vh", bgcolor: colors.rootBg, color: colors.textPrimary, flexDirection: "column" }}>
         {animations}
-
-        {(wsError || fetchError) && (
-          <Alert severity={wsError ? "warning" : "error"} sx={{ m: 1, zIndex: 1000 }}>
-            {wsError || fetchError}
-          </Alert>
-        )}
 
         <Box sx={{ display: "flex", flex: 1, minHeight: 0 }}>
           <Drawer
@@ -352,4 +339,13 @@ export default function App() {
       </ErrorBoundary>
     </ThemeProvider>
   );
+}
+
+function compareByField(a, b, key, direction) {
+  if (key === "duration") {
+    return direction === "asc" ? a - b : b - a;
+  }
+  const aStr = String(a || "");
+  const bStr = String(b || "");
+  return direction === "asc" ? aStr.localeCompare(bStr) : bStr.localeCompare(aStr);
 }

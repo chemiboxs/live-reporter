@@ -3,6 +3,17 @@ import { useEffect, useRef, useState } from "react";
 const MAX_RETRIES = 5;
 const BASE_DELAY = 1000;
 
+async function checkServerHealth(wsUrl) {
+  try {
+    const httpUrl = wsUrl.replace("ws://", "http://").replace("wss://", "https://");
+    const baseUrl = httpUrl.split("?")[0].replace(/\/$/, "");
+    const res = await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(3000) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export default function useWebSocket(url, onMessage) {
   const [wsConnected, setWsConnected] = useState(false);
   const [wsError, setWsError] = useState(null);
@@ -14,9 +25,17 @@ export default function useWebSocket(url, onMessage) {
   useEffect(() => {
     mountedRef.current = true;
 
-    const connect = () => {
+    const connect = async () => {
       if (!mountedRef.current) return;
       if (wsRef.current?.readyState === WebSocket.OPEN || wsRef.current?.readyState === WebSocket.CONNECTING) return;
+
+      const healthy = await checkServerHealth(url);
+      if (!mountedRef.current) return;
+
+      if (!healthy) {
+        scheduleReconnect();
+        return;
+      }
 
       try {
         const socket = new WebSocket(url);
@@ -68,11 +87,10 @@ export default function useWebSocket(url, onMessage) {
       }, delay);
     };
 
-    const timer = setTimeout(() => connect(), 0);
+    connect();
 
     return () => {
       mountedRef.current = false;
-      clearTimeout(timer);
       if (wsRef.current) wsRef.current.close();
       if (wsTimeoutRef.current) clearTimeout(wsTimeoutRef.current);
     };
