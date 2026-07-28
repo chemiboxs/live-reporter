@@ -1,8 +1,9 @@
+import { memo } from "react";
 import { Box, ListItem, ListItemButton, Typography } from "@mui/material";
 import HealthBar from "./HealthBar";
 import { STATUS_COLORS } from "../theme";
 
-export default function WorkflowListItem({
+const WorkflowListItem = memo(function WorkflowListItem({
   wf,
   wfStats,
   isSelected,
@@ -53,4 +54,6 @@ export default function WorkflowListItem({
       </ListItemButton>
     </ListItem>
   );
-}
+});
+
+export default WorkflowListItem;

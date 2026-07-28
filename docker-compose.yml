@@ -17,4 +17,9 @@ services:
   redis:
     image: redis:7-alpine
     container_name: reporter-redis
+    volumes:
+      - redis-data:/data
+
+volumes:
+  redis-data:
 

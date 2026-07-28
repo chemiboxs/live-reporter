@@ -13,6 +13,7 @@ import WorkflowListItem from "./components/WorkflowListItem";
 import StatsCards from "./components/StatsCards";
 import DurationFilter from "./components/DurationFilter";
 import ErrorBoundary from "./components/ErrorBoundary";
+import LogPanel from "./components/LogPanel";
 import useWorkflows from "./hooks/useWorkflows";
 import useWebSocket from "./hooks/useWebSocket";
 
@@ -25,6 +26,7 @@ export default function App() {
   const [isDarkMode, setIsDarkMode] = useState(true);
   const theme = isDarkMode ? "dark" : "light";
   const colors = useMemo(() => getColors(theme), [theme]);
+  const muiTheme = useMemo(() => getMuiTheme(theme), [theme]);
 
   const { workflows, setWorkflows, fetchError, fetchWorkflowDetails } = useWorkflows(SERVER_URL, WS_TOKEN);
 
@@ -38,6 +40,7 @@ export default function App() {
   const [groupByError, setGroupByError] = useState(false);
   const [showDurationFilter, setShowDurationFilter] = useState(false);
   const [newlyAddedId, setNewlyAddedId] = useState(null);
+  const [logs, setLogs] = useState([]);
 
   const filteredWorkflows = useMemo(() =>
     workflows.filter((wf) => {
@@ -65,7 +68,7 @@ export default function App() {
     if (!selected?.tests) return [];
     let tests = filterTestsByStatus(selected.tests, effectiveStatusFilter);
     tests = tests.filter((t) => t.duration >= durationRange[0] && t.duration <= durationRange[1]);
-    return tests.sort((a, b) =>
+    return [...tests].sort((a, b) =>
       compareByField(a[sortConfig.key], b[sortConfig.key], sortConfig.key, sortConfig.direction)
     );
   }, [selected, effectiveStatusFilter, sortConfig, durationRange]);
@@ -88,14 +91,15 @@ export default function App() {
   }, []);
 
   const handleStatusFilterClick = useCallback((key) => {
-    if (key === "failed" && (stats.failed + stats.broken) === 0) return;
-    if (key === "passed" && stats.passed === 0) return;
-    if (key === "skipped" && stats.skipped === 0) return;
-    if (key === "rerun" && stats.rerun === 0) return;
-    setStatusFilter(effectiveStatusFilter === key ? null : key);
-  }, [stats, effectiveStatusFilter]);
+    setStatusFilter((prev) => prev === key ? null : key);
+  }, []);
 
   const handleWsMessage = useCallback((msg) => {
+    if (msg.type === "log") {
+      setLogs((prev) => [...prev, msg].slice(-500));
+      return;
+    }
+
     if (msg.newWorkflow) {
       setNewlyAddedId(msg.newWorkflow);
       setTimeout(() => setNewlyAddedId(null), 4000);
@@ -132,6 +136,8 @@ export default function App() {
 
   const { wsConnected, wsError } = useWebSocket(WS_URL, handleWsMessage);
 
+  const handleClearLogs = useCallback(() => setLogs([]), []);
+
   useEffect(() => {
     const handleKeyDown = (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "f") {
@@ -161,7 +167,7 @@ export default function App() {
   }, [filteredWorkflows, hoveredWorkflow]);
 
   return (
-    <ThemeProvider theme={getMuiTheme(theme)}>
+    <ThemeProvider theme={muiTheme}>
       <ErrorBoundary>
       <Box sx={{ display: "flex", height: "100vh", bgcolor: colors.rootBg, color: colors.textPrimary, flexDirection: "column" }}>
         {animations}
@@ -337,6 +343,7 @@ export default function App() {
         </Box>
       </Box>
       </ErrorBoundary>
+      <LogPanel logs={logs} onClear={handleClearLogs} />
     </ThemeProvider>
   );
 }

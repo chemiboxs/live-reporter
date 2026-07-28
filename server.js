@@ -19,9 +19,10 @@ const KEY = {
 const TTL_SECONDS = 4 * 60 * 60;
 const IDLE_TIMEOUT_MS = 60 * 1000;
 
+const startTime = Date.now();
 const app = express();
 const server = createServer(app);
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: 100 * 1024 });
 const redis = new Redis({
   host: process.env.REDIS_HOST || "localhost",
   port: process.env.REDIS_PORT || 6379,
@@ -30,11 +31,21 @@ const redis = new Redis({
 });
 
 redis.on("error", (err) => {
-  console.error(`[${ts()}] Redis error:`, err.message);
+  serverLog("error", "Redis error:", err.message);
+});
+
+redis.on("connect", async () => {
+  serverLog("info", "Redis connected");
+  try {
+    await redis.config("SET", "maxmemory", "1gb");
+    await redis.config("SET", "maxmemory-policy", "allkeys-lru");
+  } catch (err) {
+    serverLog("warn", "Could not set Redis maxmemory:", err.message);
+  }
 });
 
 redis.connect().catch((err) => {
-  console.error(`[${ts()}] Redis connection failed:`, err.message);
+  serverLog("error", "Redis connection failed:", err.message);
 });
 
 function safeJsonParse(str) {
@@ -63,14 +74,27 @@ function broadcast(data) {
   });
 }
 
-function asyncHandler(fn) {
-  return (req, res, next) => {
-    Promise.resolve(fn(req, res, next)).catch(next);
-  };
+function serverLog(level, ...args) {
+  const msg = args.join(" ");
+  const timestamp = ts();
+  const fn = level === "error" ? console.error : level === "warn" ? console.warn : console.log;
+  fn(`[${timestamp}] ${msg}`);
+  try { broadcast({ type: "log", level, text: msg, ts: timestamp }); } catch {}
 }
 
-function log(req, _res, next) {
-  console.log(`[${ts()}] ${req.method} ${req.originalUrl}`);
+const VALID_STATUSES = ["passed", "failed", "broken", "skipped", "pending"];
+
+const asyncHandler = (fn) => (req, res, next) => {
+  Promise.resolve(fn(req, res, next)).catch(next);
+};
+
+function log(req, res, next) {
+  const start = Date.now();
+  res.on("finish", () => {
+    const duration = Date.now() - start;
+    const label = duration > 1000 ? ` SLOW` : "";
+    serverLog("info", `${req.method} ${req.originalUrl} ${res.statusCode} (${duration}ms)${label}`);
+  });
   next();
 }
 
@@ -79,20 +103,64 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
 
-app.use(express.json());
+app.use(express.json({ limit: "100kb" }));
 app.use(log);
 
-const apiLimiter = rateLimit({
+const activeSenders = new Map();
+const MAX_ACTIVE_SENDERS = 300;
+const SENDER_WINDOW_MS = 3 * 60 * 1000;
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, ts] of activeSenders) {
+    if (now - ts > SENDER_WINDOW_MS) activeSenders.delete(ip);
+  }
+}, 30 * 1000);
+
+app.use("/api/push-result", (req, res, next) => {
+  const ip = req.ip;
+  const now = Date.now();
+
+  if (activeSenders.has(ip)) {
+    activeSenders.set(ip, now);
+    return next();
+  }
+
+  if (activeSenders.size >= MAX_ACTIVE_SENDERS) {
+    serverLog("warn", `Active sender limit hit (${MAX_ACTIVE_SENDERS}), rejecting ${ip}`);
+    return res.status(429).json({ error: "Too many concurrent senders" });
+  }
+
+  activeSenders.set(ip, now);
+  next();
+});
+
+const globalLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 1000,
+  keyGenerator: () => "__global__",
   standardHeaders: true,
   legacyHeaders: false,
 });
-app.use("/api/push-result", apiLimiter);
+app.use("/api/push-result", globalLimiter);
+
+const senderLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 200,
+  keyGenerator: (req) => req.ip,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res) => {
+    serverLog("warn", `Sender rate limit hit for ${req.ip}`);
+    res.status(429).json({ error: "Too many requests from this sender" });
+  },
+});
+app.use("/api/push-result", senderLimiter);
 
 app.use("/api", (req, res, next) => {
   const token = req.query.token || req.headers["authorization"];
   if (token !== process.env.WS_TOKEN) {
+    serverLog("warn", `Auth failed for ${req.method} ${req.originalUrl} from ${req.ip}`);
     return res.status(401).json({ error: "Unauthorized" });
   }
   next();
@@ -100,10 +168,21 @@ app.use("/api", (req, res, next) => {
 
 const workflowLastUpdate = new Map();
 
+const scanKeys = async (pattern) => {
+  const keys = [];
+  let cursor = '0';
+  do {
+    const [next, batch] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 500);
+    cursor = next;
+    keys.push(...batch);
+  } while (cursor !== '0');
+  return keys;
+};
+
 const checkIdleWorkflows = async () => {
   try {
     const now = Date.now();
-    const keys = await redis.keys(`${KEY.WORKFLOW}:*`);
+    const keys = await scanKeys(`${KEY.WORKFLOW}:*`);
 
     for (const key of keys) {
       const id = key.replace(`${KEY.WORKFLOW}:`, "");
@@ -114,18 +193,18 @@ const checkIdleWorkflows = async () => {
       if (!completed && !idle && lastUpdate && now - lastUpdate > IDLE_TIMEOUT_MS) {
         await redis.set(`${KEY.IDLE}:${id}`, "true", "EX", TTL_SECONDS);
         broadcast({ workflow_id: id, idle: true });
-        console.log(`[${ts()}] Workflow ${id} marked as idle`);
+        serverLog("info", `Workflow ${id} marked as idle`);
       }
     }
   } catch (err) {
-    console.error(`[${ts()}] Idle check error:`, err.message);
+    serverLog("error", "Idle check error:", err.message);
   }
 };
 
 setInterval(checkIdleWorkflows, 30 * 1000);
 
 app.get("/api/workflows", asyncHandler(async (req, res) => {
-  const keys = await redis.keys(`${KEY.WORKFLOW}:*`);
+  const keys = await scanKeys(`${KEY.WORKFLOW}:*`);
 
   const workflows = await Promise.all(
     keys.map(async (k) => {
@@ -168,8 +247,18 @@ app.get("/api/workflows/:id", asyncHandler(async (req, res) => {
   }, fePrId));
 }));
 
-app.get("/health", (req, res) => {
-  res.json({ status: "ok" });
+app.get("/health", async (req, res) => {
+  let redisOk = false;
+  try {
+    await redis.ping();
+    redisOk = true;
+  } catch {}
+  res.json({
+    status: "ok",
+    uptime: Math.floor((Date.now() - startTime) / 1000),
+    redis: redisOk ? "connected" : "disconnected",
+    wsClients: wss.clients.size,
+  });
 });
 
 app.get("/api/results/:id", asyncHandler(async (req, res) => {
@@ -203,11 +292,30 @@ app.get("/api/results/:id", asyncHandler(async (req, res) => {
 
 app.post("/api/push-result", asyncHandler(async (req, res) => {
   const result = req.body;
-  const { workflow_id, workflow_name, fe_pr_id, completed, test_id } = result;
+
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    return res.status(400).json({ error: "Request body must be a JSON object" });
+  }
+
+  const { workflow_id, workflow_name, fe_pr_id, completed, test_id, status } = result;
 
   if (!workflow_id) {
     return res.status(400).json({ error: "workflow_id is required" });
   }
+
+  if (completed) {
+    if (test_id) {
+      return res.status(400).json({ error: "Completion payload must not include test_id" });
+    }
+  } else {
+    if (!test_id) {
+      return res.status(400).json({ error: "test_id is required for non-completion payloads" });
+    }
+    if (!status || !VALID_STATUSES.includes(status)) {
+      return res.status(400).json({ error: `status must be one of: ${VALID_STATUSES.join(", ")}` });
+    }
+  }
+
   if (!workflow_name) {
     result.workflow_name = "Unknown";
   }
@@ -239,6 +347,7 @@ app.post("/api/push-result", asyncHandler(async (req, res) => {
       storedFePrId
     ));
 
+    serverLog("info", `Completed ${workflow_id} (${result.workflow_name})`);
     return res.sendStatus(200);
   }
 
@@ -264,6 +373,9 @@ app.post("/api/push-result", asyncHandler(async (req, res) => {
 
   broadcast(finalResult);
 
+  const action = isRerun ? "rerun" : !exists ? "new" : "update";
+  serverLog("info", `${action} test ${test_id} => ${result.status} in ${workflow_id} (${result.workflow_name})`);
+
   if (!exists) {
     broadcast(withOptionalFePrId(
       { newWorkflow: workflow_id, workflow_name: result.workflow_name },
@@ -278,11 +390,17 @@ wss.on("connection", (ws, req) => {
   const token = new URLSearchParams(req.url.replace("/?", "")).get("token");
 
   if (token !== process.env.WS_TOKEN) {
+    serverLog("warn", `WS auth failed from ${req.socket.remoteAddress}`);
     ws.close(1008, "Unauthorized");
     return;
   }
 
-  console.log(`[${ts()}] WS client connected`);
+  const clientIp = req.socket.remoteAddress;
+  serverLog("info", `WS client connected (${wss.clients.size} total)`);
+
+  ws.on("close", () => {
+    serverLog("info", `WS client disconnected (${wss.clients.size} remaining)`);
+  });
 });
 
 app.use((req, res) => {
@@ -290,14 +408,16 @@ app.use((req, res) => {
 });
 
 app.use((err, req, res, _next) => {
-  console.error(`[${ts()}] Unhandled error:`, err.message || err);
+  serverLog("error", "Unhandled error:", err.message || err);
   res.status(500).json({ error: "Internal server error" });
 });
 
 server.on("error", (err) => {
-  console.error(`[${ts()}] Server error:`, err.message);
+  serverLog("error", "Server error:", err.message);
 });
 
 server.listen(3000, () => {
-  console.log(`[${ts()}] REST API + WS running on http://localhost:3000`);
+  const hasWsToken = !!process.env.WS_TOKEN;
+  const redisHost = process.env.REDIS_HOST || "localhost";
+  serverLog("info", `Server started on http://localhost:3000 (redis: ${redisHost}, auth: ${hasWsToken ? "yes" : "no"})`);
 });

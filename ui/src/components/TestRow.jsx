@@ -100,7 +100,7 @@ export default function TestRow({ test, expandedTest, setExpandedTest, colors })
           <TableCell colSpan={5} sx={{ p: 0, border: "none" }}>
             <Collapse in={isExpanded} timeout="auto" unmountOnExit>
               <Box sx={{ p: 2, mx: 2, mb: 2, bgcolor: colors.errorTraceBg, borderRadius: "8px", border: `1px solid ${colors.errorTraceBorder}`, fontFamily: "'JetBrains Mono', monospace", fontSize: "0.8rem", maxHeight: "400px", overflow: "auto" }}>
-                {formatErrorMessage(test.error, colors)}
+                {isExpanded && formatErrorMessage(test.error, colors)}
               </Box>
             </Collapse>
           </TableCell>
